@@ -19,10 +19,10 @@ SUCCESS_FAR_INDEX = _FAR_TO_INDEX.get(SUCCESS_FAR, 1)
 @dataclass
 class AdvTGDConfig:
     # --- Model & Env ---
-    model_id: str = "stabilityai/stable-diffusion-2-1"
+    model_id: str = "sd2-community/stable-diffusion-2-1"
     resolution: int = 768
     # Using field(default_factory=...) to prevent issues with torch init at import time
-    device: torch.device = field(default_factory=lambda: torch.device("cuda:1" if torch.cuda.is_available() else "cpu"))
+    device: torch.device = field(default_factory=lambda: torch.device("cuda:0" if torch.cuda.is_available() else "cpu"))
 
     # --- FR Models ---
     train_ensemble_frs: Tuple[str, ...] = ('FaceNet', "IRSE50")

@@ -16,9 +16,14 @@ from peft import LoraConfig, get_peft_model
 
 # --- Local Modules ---
 from config import AdvTGDConfig, THRESHOLDS, FACENET_TAU_1E3
-from face_processor import FaceProcessor, _top_percent_soft_mask, _ellipse_prior, _fr_target_saliency_from_src, \
+from face_processor import FaceProcessor, \
+    _top_percent_soft_mask \
+        , _ellipse_prior, _fr_target_saliency_from_src, \
     _normalize01, save_sgsm_visualization
-from losses import softmin_stack, tv_loss, eot_augs, check_finite, psnr, ssim_approx, get_hinge_threshold
+from losses import softmin_stack, \
+    tv_loss, \
+        eot_augs, \
+            check_finite, psnr, ssim_approx, get_hinge_threshold
 from dataset_userT import SimpleSrcTgtDataset
 from utils import get_fr_model
 
@@ -548,6 +553,7 @@ def run_adv_tgd(run_ablation=False):
     RUN_ID = "ccs_eval"
     base_cfg = AdvTGDConfig()
 
+    # if run_ablation is False, we run the main Adv-TGD experiment.
     experiments = [
         {"name": "SGSM_Proposed", "changes": {}},
         {"name": "Saliency_Mask", "changes": {"use_hybrid_mask": False, "use_smart_masks": True}},
@@ -578,12 +584,17 @@ def run_adv_tgd(run_ablation=False):
     fa_model = face_alignment.FaceAlignment(face_alignment.LandmarksType.TWO_D, flip_input=False, device=str(
         base_cfg.device)) if base_cfg.align_faces and face_alignment else None
 
-    TRAIN_ENSEMBLE = [{"name": n, "model": get_fr_model(n, device=base_cfg.device).eval().requires_grad_(False),
+    # The attacker ensemble used for learning the adversarial diffusion model
+    TRAIN_ENSEMBLE = [{"name": n, 
+                    "model": get_fr_model(n, device=base_cfg.device).eval().requires_grad_(False),
                        "size": fr_size_from_name(n),
                        "tau": get_hinge_threshold(n, THRESHOLDS, base_cfg.hinge_far_level)} for n in
                       base_cfg.train_ensemble_frs]
-    EVAL_ENSEMBLE = [{"name": n, "model": get_fr_model(n, device=base_cfg.device).eval().requires_grad_(False),
-                      "size": fr_size_from_name(n), "tau": get_hinge_threshold(n, THRESHOLDS, base_cfg.hinge_far_level)}
+    # The victim model used for evaluatinng the Adv-TGD attack.
+    EVAL_ENSEMBLE = [{"name": n, 
+                      "model": get_fr_model(n, device=base_cfg.device).eval().requires_grad_(False),
+                      "size": fr_size_from_name(n), 
+                      "tau": get_hinge_threshold(n, THRESHOLDS, base_cfg.hinge_far_level)}
                      for n in base_cfg.eval_frs]
 
     print("[INFO] Building dataset pairs...")
@@ -645,14 +656,19 @@ def run_adv_tgd(run_ablation=False):
     for exp in experiments:
         print(f"\n>>> Running Setup: {exp['name']} <<<")
         cfg = copy.deepcopy(base_cfg)
-        for param, val in exp["changes"].items(): setattr(cfg, param, val)
+        for param, val in exp["changes"].items(): setattr(cfg, 
+                                                          param, 
+                                                          val)
 
-        exp_dir = os.path.join(f"results_{RUN_ID}", f"run_{exp['name']}")
+        exp_dir = os.path.join(f"results_{RUN_ID}", 
+                               f"run_{exp['name']}")
         ensure_dir(exp_dir)
 
         current_pair_log = []
         for spec in subset_specs:
-            train_one_pair(spec, exp_dir, TRAIN_ENSEMBLE, tokenizer, text_encoder, vae, unet_base, noise_scheduler,
+            train_one_pair(spec, exp_dir, TRAIN_ENSEMBLE, 
+                           tokenizer, text_encoder, vae, unet_base,
+                           noise_scheduler,
                            alphas_cumprod, fa_model, cfg)
             current_pair_log.append({"out_dir": os.path.join(exp_dir, spec['out_id']), "src_path": spec["src_path"],
                                      "tgt_path": spec["tgt_path"]})
@@ -661,7 +677,9 @@ def run_adv_tgd(run_ablation=False):
         eval_fr_name, tau_asr = EVAL_ENSEMBLE[0]["name"], THRESHOLDS[EVAL_ENSEMBLE[0]["name"]][1]
 
         for pair_info in current_pair_log:
-            res = reevaluate_one_pair_ensemble(pair_info, EVAL_ENSEMBLE, fa_model, cfg)
+            res = reevaluate_one_pair_ensemble(pair_info, 
+                                               EVAL_ENSEMBLE, fa_model, 
+                                               cfg)
             metric_sums["psnr"] += res["psnr_final"]
             metric_sums["ssim"] += res["ssim_final"]
             cos_val = res["cos_tgt_final"].get(eval_fr_name, 0.0)

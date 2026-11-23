@@ -5,6 +5,9 @@ from fr_model import IRSE_50, MobileFaceNet, IR_152, InceptionResnetV1
 import torch.nn.functional as F
 
 
+WEIGHTS_DIR = 'pretrained_model/assets/models'
+
+
 def setup_seed(seed):
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
@@ -15,16 +18,16 @@ def setup_seed(seed):
 def get_fr_model(name, device=torch.device("cuda")):
     if name == 'IRSE50':
         model = IRSE_50()
-        model.load_state_dict(torch.load('pretrained_model/irse50.pth', map_location="cpu"))
+        model.load_state_dict(torch.load(f'{WEIGHTS_DIR}/irse50.pth', map_location="cpu"))
     elif name == 'MobileFace':
         model = MobileFaceNet(512)
-        model.load_state_dict(torch.load('pretrained_model/mobile_face.pth', map_location="cpu"))
+        model.load_state_dict(torch.load(f'{WEIGHTS_DIR}/mobile_face.pth', map_location="cpu"))
     elif name == 'IR152':
         model = IR_152([112, 112])
-        model.load_state_dict(torch.load('pretrained_model/ir152.pth', map_location="cpu"))
+        model.load_state_dict(torch.load(f'{WEIGHTS_DIR}/ir152.pth', map_location="cpu"))
     elif name == 'FaceNet':
         model = InceptionResnetV1(num_classes=8631)
-        model.load_state_dict(torch.load('pretrained_model/facenet.pth', map_location="cpu"))
+        model.load_state_dict(torch.load(f'{WEIGHTS_DIR}/facenet.pth', map_location="cpu"))
     else:
         raise ValueError(f'Invalid model name: {name}')
     return model.to(device)

@@ -248,3 +248,111 @@ def save_sgsm_visualization(src_img, saliency_map, semantic_hull, final_mask, sa
 
     top_row = np.hstack([src_img, heatmap, hull_viz, mask_overlay])
     cv2.imwrite(save_path, top_row)
+
+
+# ---------------- Standalone test ----------------
+
+def _test_one(proc, fa, image_path, out_dir):
+    """Run align -> mask -> blend on one image. Returns (ok, timings dict)."""
+    import time
+    import traceback
+    t = {}
+    os.makedirs(out_dir, exist_ok=True)
+
+    if fa is not None:
+        try:
+            t0 = time.perf_counter()
+            img_np = cv2.cvtColor(cv2.imread(image_path), cv2.COLOR_BGR2RGB)
+            n = len(fa.get_landmarks(img_np) or [])
+            t["landmarks"] = time.perf_counter() - t0
+            print(f"[TEST] {image_path}: landmarks found: {n}")
+        except Exception:
+            print("[TEST] get_landmarks raised:")
+            traceback.print_exc()
+
+    t0 = time.perf_counter()
+    aligned, M = proc.align_face(image_path)
+    t["align"] = time.perf_counter() - t0
+    if aligned is None:
+        print(f"[TEST] FAIL: align_face returned None for {image_path}")
+        return False, t
+    aligned_path = os.path.join(out_dir, "aligned.png")
+    aligned.save(aligned_path)
+
+    t0 = time.perf_counter()
+    mask, _ = proc.get_landmark_mask(aligned)
+    if mask is not None:
+        transforms.ToPILImage()(mask.squeeze(0).cpu()).save(os.path.join(out_dir, "mask.png"))
+        feathered = proc.clean_and_feather_mask(mask)
+        transforms.ToPILImage()(feathered.squeeze(0).cpu()).save(os.path.join(out_dir, "mask_feathered.png"))
+        print(f"[TEST] mask coverage={float(mask.mean()):.3f}")
+    else:
+        print("[TEST] mask: None")
+    t["mask"] = time.perf_counter() - t0
+
+    t0 = time.perf_counter()
+    blended = proc.blend_image(aligned_path, image_path, M)
+    t["blend"] = time.perf_counter() - t0
+    if blended is None:
+        print("[TEST] FAIL: blend_image returned None")
+        return False, t
+    blended.save(os.path.join(out_dir, "blended.png"))
+    return True, t
+
+
+def main():
+    """Smoke-test FaceProcessor on one or more images, with per-stage timings.
+
+    Usage:
+        python face_processor.py --image a.jpg [b.jpg c.jpg ...] [--out fp_test_out] [--cpu] [--no-fa]
+    """
+    import argparse
+    import time
+    import traceback
+    from config import AdvTGDConfig
+
+    ap = argparse.ArgumentParser(description="Test FaceProcessor on one or more images.")
+    ap.add_argument("--image", nargs="+", required=True, help="Path(s) to face image(s)")
+    ap.add_argument("--out", default="fp_test_out", help="Output directory")
+    ap.add_argument("--cpu", action="store_true", help="Force CPU")
+    ap.add_argument("--no-fa", action="store_true", help="Skip face_alignment (tests the fallback path)")
+    args = ap.parse_args()
+
+    cfg = AdvTGDConfig()
+    if args.cpu:
+        cfg.device = torch.device("cpu")
+    print(f"[TEST] device={cfg.device} resolution={cfg.resolution} images={len(args.image)}")
+
+    fa = None
+    t0 = time.perf_counter()
+    if not args.no_fa:
+        try:
+            import face_alignment
+            fa = face_alignment.FaceAlignment(face_alignment.LandmarksType.TWO_D,
+                                              flip_input=False, device=str(cfg.device))
+        except Exception:
+            print("[TEST] face_alignment failed to load:")
+            traceback.print_exc()
+            return
+    print(f"[TEST] face_alignment load time: {time.perf_counter() - t0:.2f}s")
+
+    proc = FaceProcessor(fa, cfg)
+    t_all = time.perf_counter()
+    results = []
+    for img in args.image:
+        name = os.path.splitext(os.path.basename(img))[0]
+        t_img = time.perf_counter()
+        ok, t = _test_one(proc, fa, img, os.path.join(args.out, name))
+        t["total"] = time.perf_counter() - t_img
+        results.append((name, ok, t))
+
+    print("[TEST] ---- summary ----")
+    for name, ok, t in results:
+        parts = " ".join(f"{k}={v:.2f}s" for k, v in t.items())
+        print(f"[TEST] {name}: {'OK' if ok else 'FAIL'}  {parts}")
+    n_ok = sum(ok for _, ok, _ in results)
+    print(f"[TEST] {n_ok}/{len(results)} OK, wall time {time.perf_counter() - t_all:.2f}s")
+
+
+if __name__ == "__main__":
+    main()
