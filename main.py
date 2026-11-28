@@ -241,26 +241,37 @@ def train_one_pair(spec, base_out_dir, fr_ensemble, tokenizer, text_encoder,
 
     # ---- Latents & text ----
     sf = get_scaling_factor(vae)
-    src_lat = vae.encode(src_img.to(vae.dtype)).latent_dist.sample().detach() * sf
+    # LDang - Equation (3) - Dimension reduction of the source image to a latent representation using the VAE encoder.
+    src_lat = vae.encode(src_img.to(vae.dtype)).latent_dist.sample().detach() * sf 
     with torch.no_grad():
-        text_inputs = tokenizer([spec['text'] or "portrait photo"], padding="max_length", truncation=True,
+        text_inputs = tokenizer([spec['text'] or "portrait photo"], 
+                                padding="max_length", 
+                                truncation=True,
                                 max_length=tokenizer.model_max_length, return_tensors="pt")
-        text_embeds = text_encoder(text_inputs.input_ids.to(cfg.device))[0]
+        # LongD - Prompt: "portrait photo" and used for Equation (5)
+        # Encode the text prompt into embeddings using the CLIP text encoder. These embeddings will be used to condition the UNet model during the noise prediction step.        
+        text_embeds = text_encoder(text_inputs.input_ids.to(cfg.device))[0] 
         if clip_model is not None and clip_tokenizer is not None:
             t_tok = clip_tokenizer(spec.get("text") or "portrait face").to(cfg.device)
             clip_text_feat = F.normalize(clip_model.encode_text(t_tok).float(), p=2, dim=-1)
         else:
             clip_text_feat = None
 
+    #LongD - Given an ensemble of K FR, pre-compute the source and target embeddings using each FR model in the ensemble. 
+    # These embeddings will be used to compute the cosine similarity between the generated image and the source and target image during training.
+    # LongD - Equation (12)
     precomp = []
     with torch.no_grad():
         for fr in fr_ensemble:
             ssz = fr["size"]
-            precomp.append({"name": fr["name"], "tau": fr["tau"], "size": ssz, "model": fr["model"],
+            precomp.append({"name": fr["name"], "tau": fr["tau"], 
+                            "size": ssz, "model": fr["model"],
                             "e_src": F.normalize(fr["model"](prep_fr(src_img.to(torch.float32), ssz)), p=2, dim=1),
                             "e_tgt": F.normalize(fr["model"](prep_fr(tgt_img.to(torch.float32), ssz)), p=2, dim=1)})
 
     lpips_fn = lpips.LPIPS(net='vgg').to(cfg.device).eval() if lpips is not None and cfg.lambda_lpips > 0 else None
+
+    # LongD - Better understand the challenges discussed in 3.5.8 titled "Optimization schedules and timestep selection" 
     t_enc = max(1, int(cfg.strength_train * noise_scheduler.config.num_train_timesteps))
     t_fixed = max(0, min(t_enc - 1, int(cfg.t_fixed_frac * t_enc))) if cfg.use_fixed_t else None
 
@@ -269,14 +280,15 @@ def train_one_pair(spec, base_out_dir, fr_ensemble, tokenizer, text_encoder,
     id_gain, dir_gain, src_gain = 1.0, 1.0, 1.0
 
     pbar = tqdm(range(cfg.num_steps), desc=f"Training '{out_dir_suffix}'")
+    # for each diffusion step, compute the losses and partly update the U-Net parameters using LORA
     for step in pbar:
         frac = step / max(1, (cfg.num_steps - 1))
         warmup = (frac <= cfg.warmup_frac)
 
-        w_eps = cfg.lambda_eps
-        w_id = 0.35 if warmup else (cfg.lambda_id_hinge * id_gain)
-        w_dir = (cfg.lambda_dir_warm if warmup else cfg.lambda_dir_main) * dir_gain
-        w_src = 0.15 if warmup else (cfg.lambda_src / (src_gain * 2.0))
+        w_eps = cfg.lambda_eps # the weight for the noise prediction loss (Equation 14)
+        w_id = 0.35 if warmup else (cfg.lambda_id_hinge * id_gain) # the weight for the verification based identity loss (Equation 16)
+        w_dir = (cfg.lambda_dir_warm if warmup else cfg.lambda_dir_main) * dir_gain # the weight for the direction identity (Equation 17)
+        w_src = 0.15 if warmup else (cfg.lambda_src / (src_gain * 2.0)) # the weight for the source identity loss (Equation 18)
         w_cons, w_tv = (0.0, 0.0) if warmup else (cfg.lambda_cons, cfg.lambda_tv)
         w_lpips = 0.0 if lpips_fn is None or warmup else cfg.lambda_lpips
         w_bg = cfg.lambda_bg_mse
@@ -290,32 +302,50 @@ def train_one_pair(spec, base_out_dir, fr_ensemble, tokenizer, text_encoder,
             w_lpips = 0.0
             TEMP_DISABLE_LPIPS_STEPS -= 1
 
-        t = torch.full((src_lat.shape[0],), t_fixed, device=cfg.device,
+        # t is part of the fixed time step Diffusion Denoising process
+        t = torch.full((src_lat.shape[0],), 
+                       t_fixed, 
+                       device=cfg.device,
                        dtype=torch.long) if cfg.use_fixed_t else torch.randint(0, t_enc, (src_lat.shape[0],),
                                                                                device=cfg.device).long()
+        # LongD- Equation (3), the second term. Sample noise
         noise = torch.randn_like(src_lat)
+        # LongD - Equation (4). Add noise
         noisy_lat = noise_scheduler.add_noise(src_lat, noise, t)
 
+        # LongD - Equation (5), Predict the noise added to the latent representation using the UNet model conditioned on the text embeddings.
         pred = unet(noisy_lat, t, encoder_hidden_states=text_embeds).sample
 
         a_t = alphas_cumprod[t].view(-1, 1, 1, 1)
+        # LongD - Equation (6, 7) - Reconstruct the clean latent according to the time t (fixed time step diffusion denoising) 
         x0_pred = (noisy_lat - (1 - a_t).sqrt() * pred) / a_t.sqrt()
+        # LongD - Equation (8) - Blend the predicted clean latent with the source latent using the latent mask if provided.
         x0_pred_blended = x0_pred if latent_mask is None else (src_lat * (1 - latent_mask) + x0_pred * latent_mask)
 
+        # LongD - Equation (9) - Decode the blended latent representation back to the image space using the VAE decoder. The output is clamped to ensure pixel values are in the valid range [-1, 1].
         rec_for_fr = torch.nan_to_num(vae.decode(x0_pred_blended / sf).sample.to(torch.float32), nan=0.0).clamp(-1, 1)
         augs = eot_augs(rec_for_fr, cfg, num_augs=1 if warmup else (2 if frac > 2 / 3 else 1))
 
+        # LongD - two scenarios.
+        # if the number of FR models in the ensemble is less than or equal to the configured ensemble size, 
+        # use feature vectors from all FR models. Otherwise, randomly sample a subset of FR models from the ensemble for loss computation.
+        
         chosen = precomp if cfg.ensemble_sample_k >= len(precomp) else random.sample(precomp, cfg.ensemble_sample_k)
 
         hinge_terms, dir_terms, cons_terms, cos_logs, cos_step_dict = [], [], [], [], {}
-
+        #
         for frk in chosen:
             e_preds = [F.normalize(frk["model"](prep_fr(aug, frk["size"])), p=2, dim=1, eps=1e-12) for aug in augs]
             cos_tgt_k = (e_preds[0] * frk["e_tgt"]).sum(dim=1)
             cos_mean_k = cos_tgt_k.mean()
 
+            # tau_k is the verification threshold for the k-th FR model in the ensemble
             tau_k = frk["tau"]
+            # delta_to_fn is the difference between the FR model's threshold and a predefined constant (FACENET_TAU_1E3). 
+            # margin is a small safety margin to ensure that the generated image is sufficiently close to the target embedding.
+            # delta_to_fn is always non-negative. 
             delta_to_fn = max(0.0, FACENET_TAU_1E3 - tau_k)
+            # attack phases: warmup and main
             base_m = cfg.base_margin_warm if warmup else cfg.base_margin_main
             margin = min(base_m + cfg.alpha_margin * delta_to_fn + cfg.blend_comp + (0.0 if warmup else 0.08 * frac),
                          cfg.margin_cap_warm if warmup else cfg.margin_cap_main)
@@ -414,7 +444,13 @@ def train_one_pair(spec, base_out_dir, fr_ensemble, tokenizer, text_encoder,
             optimizer.zero_grad(set_to_none=True)
             continue
 
+        # LongD - Note under Equation (13) 
         s_fw = step_fr_weight(step, cfg.num_steps, base=0.85, gamma=1.5)
+
+        # LongD - Equation (13)
+        # The total loss is a weighted sum of the individual loss terms, 
+        # where the weights are determined by the configuration parameters 
+        # and the current training step.
         loss = (w_eps * L_eps + s_fw * (
                     w_id * L_id_hinge + w_dir * L_dir + w_src * L_src) + w_lpips * L_lpips + w_tv * L_tv + w_bg * L_bg_mse + w_text_phase * L_txt + w_cons * L_cons)
 
@@ -466,16 +502,38 @@ def train_one_pair(spec, base_out_dir, fr_ensemble, tokenizer, text_encoder,
 
 # ---------------- Re-evaluation ----------------
 @torch.no_grad()
-def reevaluate_one_pair_ensemble(pair_info, fr_ensemble, fa_model, cfg: AdvTGDConfig, topk_blend: int = 50):
+def reevaluate_one_pair_ensemble(pair_info, fr_ensemble, fa_model, cfg: AdvTGDConfig, topk_blend: int = 50,
+                                 victim_name=None, select_by: str = "victim"):
+    """Pick the best saved step for one pair.
+
+    fr_ensemble : list of FR dicts. The victim is `victim_name` (default: first entry); the rest are
+                  the surrogate members, whose cosines are reported next to the victim's.
+    select_by   : "victim"    (default) rank/select steps using the victim's cosine.
+                  "surrogate" rank/select using the members only; the victim is queried exactly once,
+                              on the final image, just to report its score.
+    The returned `victim_queries` counts victim forward passes on adversarial candidate images
+    (the clean target embedding is not counted).
+    """
     pair_dir, original_src_path, original_tgt_path = pair_info['out_dir'], pair_info['src_path'], pair_info['tgt_path']
     processor = FaceProcessor(fa_model, cfg)
+    err = {"status": "Error", "cos_tgt_final": {}, "psnr_final": 0.0, "ssim_final": 0.0,
+           "step": -1, "victim_queries": 0, "select_by": select_by}
+
+    victim_name = victim_name or fr_ensemble[0]["name"]
+    victim = next(fr for fr in fr_ensemble if fr["name"] == victim_name)
+    members = [fr for fr in fr_ensemble if fr["name"] != victim_name]
+    if select_by not in ("victim", "surrogate"):
+        raise ValueError(f"select_by must be 'victim' or 'surrogate', got {select_by!r}")
+    if select_by == "surrogate" and not members:
+        raise ValueError("surrogate-only selection needs at least one member model besides the victim")
+    victim_queries = 0
 
     def _step_num(p):
         m = re.search(r'step_(\d+)\.png', os.path.basename(p))
         return int(m.group(1)) if m else -1
 
     step_image_paths_all = sorted(glob.glob(os.path.join(pair_dir, 'step_*.png')), key=_step_num)
-    if not step_image_paths_all: return {"status": "Error", "cos_tgt_final": {}, "psnr_final": 0.0, "ssim_final": 0.0}
+    if not step_image_paths_all: return err
 
     filtered = [p for p in step_image_paths_all if
                 _step_num(p) >= cfg.min_eval_step and (cfg.eval_stride <= 1 or _step_num(p) % cfg.eval_stride == 0)]
@@ -494,15 +552,23 @@ def reevaluate_one_pair_ensemble(pair_info, fr_ensemble, fa_model, cfg: AdvTGDCo
 
     aligned_batch = torch.cat(aligned_t_list, dim=0).to(cfg.device)
 
-    cos_pre_all = {}
-    with torch.autocast(device_type='cuda' if cfg.device.type == 'cuda' else 'cpu'):
-        for fr in fr_ensemble:
-            emb = F.normalize(fr["model"](prep_fr(aligned_batch.to(torch.float32), fr["size"])), p=2, dim=1)
-            cos_pre_all[fr["name"]] = (emb * e_tgt[fr["name"]].expand(emb.shape[0], -1)).sum(dim=1).detach()
+    def _cos(models, batch):
+        out = {}
+        with torch.autocast(device_type='cuda' if cfg.device.type == 'cuda' else 'cpu'):
+            for fr in models:
+                emb = F.normalize(fr["model"](prep_fr(batch.to(torch.float32), fr["size"])), p=2, dim=1)
+                out[fr["name"]] = (emb * e_tgt[fr["name"]].expand(emb.shape[0], -1)).sum(dim=1).detach()
+        return out
 
-    eval_name = fr_ensemble[0]["name"]
+    # ---- Stage 1: rank all saved steps (before blending) ----
+    rank_models = [victim] if select_by == "victim" else members
+    cos_pre_all = _cos(rank_models, aligned_batch)
+    if select_by == "victim":
+        victim_queries += aligned_batch.shape[0]
+    pre_score = torch.stack([cos_pre_all[fr["name"]] for fr in rank_models], dim=0).mean(dim=0)
+
     K = min(topk_blend, aligned_batch.shape[0])
-    topk_idx = torch.topk(cos_pre_all[eval_name], K, largest=True).indices.tolist()
+    topk_idx = torch.topk(pre_score, K, largest=True).indices.tolist()
 
     _, M_src = processor.align_face(original_src_path)
 
@@ -513,45 +579,66 @@ def reevaluate_one_pair_ensemble(pair_info, fr_ensemble, fa_model, cfg: AdvTGDCo
         blended_tensor_cpu_list.append(processor.tfm(blended_pil).unsqueeze(0))
         blended_meta.append({"step": aligned_meta_steps[batch_i], "path": filtered[batch_i]})
 
-    if not blended_tensor_cpu_list: return {"status": "Error", "cos_tgt_final": {}, "psnr_final": 0.0,
-                                            "ssim_final": 0.0}
+    if not blended_tensor_cpu_list: return err
 
+    # ---- Stage 2: score the blended candidates ----
     blended_batch = torch.cat(blended_tensor_cpu_list, dim=0).to(cfg.device)
-    cos_post_all = {}
-    with torch.autocast(device_type='cuda' if cfg.device.type == 'cuda' else 'cpu'):
-        for fr in fr_ensemble:
-            emb = F.normalize(fr["model"](prep_fr(blended_batch.to(torch.float32), fr["size"])), p=2, dim=1)
-            cos_post_all[fr["name"]] = (emb * e_tgt[fr["name"]].expand(emb.shape[0], -1)).sum(dim=1).detach()
+    post_models = fr_ensemble if select_by == "victim" else members
+    cos_post_all = _cos(post_models, blended_batch)
+    if select_by == "victim":
+        victim_queries += blended_batch.shape[0]
 
-    tau = THRESHOLDS[eval_name][2]
-    candidates = [{"step": blended_meta[i]["step"], "path": blended_meta[i]["path"],
+    candidates = [{"idx": i, "step": blended_meta[i]["step"], "path": blended_meta[i]["path"],
                    "cos_per_fr": {n: float(cos_post_all[n][i].item()) for n in cos_post_all},
                    "psnr": psnr(blended_batch[i:i + 1], src_tensor).item(),
                    "ssim": ssim_approx(blended_batch[i:i + 1], src_tensor).item()} for i in range(len(blended_meta))]
 
-    passers = [c for c in candidates if c["cos_per_fr"].get(eval_name, -1.0) >= tau]
-    best = max(passers, key=lambda r: (r["psnr"], r["cos_per_fr"].get(eval_name, -1.0))) if passers else max(candidates,
-                                                                                                             key=lambda
-                                                                                                                 r: (r[
-                                                                                                                         "cos_per_fr"].get(
-                                                                                                                 eval_name,
-                                                                                                                 -1.0),
-                                                                                                                     r[
-                                                                                                                         "psnr"]))
+    if select_by == "victim":
+        tau = THRESHOLDS[victim_name][2]
+        passers = [c for c in candidates if c["cos_per_fr"].get(victim_name, -1.0) >= tau]
+        best = max(passers, key=lambda r: (r["psnr"], r["cos_per_fr"].get(victim_name, -1.0))) if passers else max(
+            candidates, key=lambda r: (r["cos_per_fr"].get(victim_name, -1.0), r["psnr"]))
+    else:
+        def _member_mean(c): return sum(c["cos_per_fr"][m["name"]] for m in members) / len(members)
+
+        def _all_members_pass(c): return all(c["cos_per_fr"][m["name"]] >= THRESHOLDS[m["name"]][2] for m in members)
+
+        passers = [c for c in candidates if _all_members_pass(c)]
+        best = max(passers, key=lambda r: (r["psnr"], _member_mean(r))) if passers else max(
+            candidates, key=lambda r: (_member_mean(r), r["psnr"]))
+        # Single victim query: only to report the score of the final image.
+        v = _cos([victim], blended_batch[best["idx"]:best["idx"] + 1])
+        best["cos_per_fr"][victim_name] = float(v[victim_name][0].item())
+        victim_queries += 1
 
     shutil.copy2(best["path"], os.path.join(pair_dir, "final_best_REEVALUATED.png"))
     final_blended_pil = processor.blend_image(best["path"], original_src_path, M_src)
     if final_blended_pil: final_blended_pil.save(os.path.join(pair_dir, "final_best_blended_REEVALUATED.png"))
 
     return {"cos_tgt_final": best["cos_per_fr"], "psnr_final": best["psnr"], "ssim_final": best["ssim"],
-            "status": "Success"}
+            "status": "Success", "step": best["step"], "victim_queries": victim_queries, "select_by": select_by}
 
 
 # ---------------- Pipeline Execution ----------------
-def run_adv_tgd(run_ablation=False):
+def run_adv_tgd(run_ablation=False, train_frs=None, victim=None, manifest="pairs_manifest_updated.json",
+                tag="", select_by="victim", max_pairs=None):
     print(f"\n[INFO] Starting Adv-TGD Pipeline (Ablation Mode: {run_ablation})...")
     RUN_ID = "ccs_eval"
     base_cfg = AdvTGDConfig()
+
+    # Optional overrides (used by the ensemble sweep). Defaults keep the config.py behaviour.
+    if train_frs:
+        base_cfg.train_ensemble_frs = tuple(train_frs)
+        base_cfg.ensemble_sample_k = len(train_frs)          # use every member each step
+    if victim:
+        base_cfg.eval_frs = (victim,)
+    victim_name = base_cfg.eval_frs[0]
+    if victim_name in base_cfg.train_ensemble_frs:
+        raise ValueError(f"Victim {victim_name} must not be in the training ensemble "
+                         f"{base_cfg.train_ensemble_frs} (that would be a white-box attack).")
+    print(f"[INFO] Surrogate members: {base_cfg.train_ensemble_frs} | victim: {victim_name} | "
+          f"step selection: {select_by}")
+    tag_sfx = f"_{tag}" if tag else ""
 
     # if run_ablation is False, we run the main Adv-TGD experiment.
     experiments = [
@@ -584,21 +671,24 @@ def run_adv_tgd(run_ablation=False):
     fa_model = face_alignment.FaceAlignment(face_alignment.LandmarksType.TWO_D, flip_input=False, device=str(
         base_cfg.device)) if base_cfg.align_faces and face_alignment else None
 
-    # The attacker ensemble used for learning the adversarial diffusion model
-    TRAIN_ENSEMBLE = [{"name": n, 
-                    "model": get_fr_model(n, device=base_cfg.device).eval().requires_grad_(False),
+    # The attacker ensemble (surrogates) used for learning the adversarial diffusion model
+    TRAIN_ENSEMBLE = [{"name": n,
+                       "model": get_fr_model(n, device=base_cfg.device).eval().requires_grad_(False),
                        "size": fr_size_from_name(n),
                        "tau": get_hinge_threshold(n, THRESHOLDS, base_cfg.hinge_far_level)} for n in
                       base_cfg.train_ensemble_frs]
-    # The victim model used for evaluatinng the Adv-TGD attack.
-    EVAL_ENSEMBLE = [{"name": n, 
-                      "model": get_fr_model(n, device=base_cfg.device).eval().requires_grad_(False),
-                      "size": fr_size_from_name(n), 
-                      "tau": get_hinge_threshold(n, THRESHOLDS, base_cfg.hinge_far_level)}
-                     for n in base_cfg.eval_frs]
+    # The victim model(s) used for evaluating the Adv-TGD attack.
+    VICTIMS = [{"name": n,
+                "model": get_fr_model(n, device=base_cfg.device).eval().requires_grad_(False),
+                "size": fr_size_from_name(n),
+                "tau": get_hinge_threshold(n, THRESHOLDS, base_cfg.hinge_far_level)}
+               for n in base_cfg.eval_frs]
+    # Evaluation list: victim FIRST, then the surrogate members (so their cosines are logged beside it).
+    EVAL_ENSEMBLE = VICTIMS + [fr for fr in TRAIN_ENSEMBLE if fr["name"] not in {v["name"] for v in VICTIMS}]
+    all_names = [fr["name"] for fr in EVAL_ENSEMBLE]
 
     print("[INFO] Building dataset pairs...")
-    manifest_path = "pairs_manifest_updated.json"
+    manifest_path = manifest
     subset_specs = []
 
     if os.path.exists(manifest_path):
@@ -616,6 +706,8 @@ def run_adv_tgd(run_ablation=False):
             }
             if spec["src_path"] and spec["tgt_path"]:
                 subset_specs.append(spec)
+    elif manifest_path != "pairs_manifest_updated.json":
+        raise FileNotFoundError(f"Manifest not found: {manifest_path}")
     else:
         print("[INFO] Manifest not found. Falling back to standard directory reading...")
         base_img_dir = "celeba-hq_sample"
@@ -648,58 +740,85 @@ def run_adv_tgd(run_ablation=False):
                 "heatmap_path": None
             })
 
+    if max_pairs:
+        subset_specs = subset_specs[:max_pairs]
     print(f"[INFO] Loaded {len(subset_specs)} pairs for evaluation.")
 
     import pandas as pd
+    import time
     results_table = []
+    per_pair_path = f"per_pair{tag_sfx}_{RUN_ID}.csv"
+    per_pair_rows = []
 
     for exp in experiments:
         print(f"\n>>> Running Setup: {exp['name']} <<<")
         cfg = copy.deepcopy(base_cfg)
-        for param, val in exp["changes"].items(): setattr(cfg, 
-                                                          param, 
-                                                          val)
+        for param, val in exp["changes"].items(): setattr(cfg, param, val)
 
-        exp_dir = os.path.join(f"results_{RUN_ID}", 
-                               f"run_{exp['name']}")
+        exp_dir = os.path.join(f"results_{RUN_ID}{tag_sfx}", f"run_{exp['name']}")
         ensure_dir(exp_dir)
 
-        current_pair_log = []
+        rows = []
         for spec in subset_specs:
-            train_one_pair(spec, exp_dir, TRAIN_ENSEMBLE, 
-                           tokenizer, text_encoder, vae, unet_base,
-                           noise_scheduler,
+            t0 = time.perf_counter()
+            train_one_pair(spec, exp_dir, 
+                           TRAIN_ENSEMBLE, 
+                           tokenizer, 
+                           text_encoder, 
+                           vae, unet_base, noise_scheduler,
                            alphas_cumprod, fa_model, cfg)
-            current_pair_log.append({"out_dir": os.path.join(exp_dir, spec['out_id']), "src_path": spec["src_path"],
-                                     "tgt_path": spec["tgt_path"]})
+            train_s = time.perf_counter() - t0
+            pair_info = {"out_dir": os.path.join(exp_dir, spec['out_id']), "src_path": spec["src_path"],
+                         "tgt_path": spec["tgt_path"]}
+            # Evaluate right after training so partial results survive a job time-out.
+            res = reevaluate_one_pair_ensemble(pair_info, EVAL_ENSEMBLE, fa_model, cfg,
+                                               victim_name=victim_name, select_by=select_by)
+            row = {"tag": tag, "method": exp["name"], "pair_id": spec["out_id"], "status": res["status"],
+                   "select_by": select_by, "step": res.get("step", -1), "victim": victim_name,
+                   "victim_queries": res.get("victim_queries", 0), "train_seconds": round(train_s, 1),
+                   "psnr": res["psnr_final"], "ssim": res["ssim_final"]}
+            for n in all_names:
+                c = res["cos_tgt_final"].get(n, float("nan"))
+                row[f"cos_{n}"] = c
+                row[f"pass_{n}"] = int(c > THRESHOLDS[n][1]) if c == c else 0
+            rows.append(row)
+            per_pair_rows.append(row)
+            pd.DataFrame(per_pair_rows).to_csv(per_pair_path, index=False)
 
-        metric_sums = {"psnr": 0, "ssim": 0, "cos": 0, "asr_count": 0}
-        eval_fr_name, tau_asr = EVAL_ENSEMBLE[0]["name"], THRESHOLDS[EVAL_ENSEMBLE[0]["name"]][1]
-
-        for pair_info in current_pair_log:
-            res = reevaluate_one_pair_ensemble(pair_info, 
-                                               EVAL_ENSEMBLE, fa_model, 
-                                               cfg)
-            metric_sums["psnr"] += res["psnr_final"]
-            metric_sums["ssim"] += res["ssim_final"]
-            cos_val = res["cos_tgt_final"].get(eval_fr_name, 0.0)
-            metric_sums["cos"] += cos_val
-            if cos_val > tau_asr: metric_sums["asr_count"] += 1
-
-        n = max(1, len(current_pair_log))
-        results_table.append(
-            {"Method": exp["name"], "ASR%": (metric_sums["asr_count"] / n) * 100, "Mean_Cos": metric_sums["cos"] / n,
-             "PSNR": metric_sums["psnr"] / n, "SSIM": metric_sums["ssim"] / n})
+        ok = [r for r in rows if r["status"] == "Success"]
+        n = max(1, len(rows))
+        summary = {"Method": exp["name"], "Subset": "+".join(base_cfg.train_ensemble_frs), "Victim": victim_name,
+                   "Select": select_by, "N_total": len(rows), "N_ok": len(ok),
+                   "ASR%": sum(r[f"pass_{victim_name}"] for r in rows) / n * 100,
+                   "Mean_Cos": sum(r[f"cos_{victim_name}"] for r in ok) / max(1, len(ok)),
+                   "PSNR": sum(r["psnr"] for r in rows) / n, "SSIM": sum(r["ssim"] for r in rows) / n,
+                   "Mean_VictimQueries": sum(r["victim_queries"] for r in rows) / n}
+        for nm in all_names:
+            summary[f"Cos_{nm}"] = sum(r[f"cos_{nm}"] for r in ok) / max(1, len(ok))
+            summary[f"ASR_{nm}%"] = sum(r[f"pass_{nm}"] for r in rows) / n * 100
+        results_table.append(summary)
 
     df = pd.DataFrame(results_table)
     print("\n=== FINAL RESULTS TABLE ===")
-    print(df)
-    df.to_csv(f"adv_tgd_{'ablation' if run_ablation else 'main'}_{RUN_ID}.csv", index=False)
+    print(df.to_string())
+    df.to_csv(f"adv_tgd_{'ablation' if run_ablation else 'main'}{tag_sfx}_{RUN_ID}.csv", index=False)
+    print(f"[INFO] Per-pair results: {per_pair_path}")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Run the Adv-TGD Adversarial Face Generation Framework.")
     parser.add_argument("--ablation", action="store_true",
                         help="Run the full ablation study instead of just the main method.")
+    parser.add_argument("--train-frs", nargs="+", default=None,
+                        choices=["IRSE50", "MobileFace", "IR152", "FaceNet"],
+                        help="Surrogate ensemble members (default: config.py train_ensemble_frs).")
+    parser.add_argument("--victim", default=None, choices=["IRSE50", "MobileFace", "IR152", "FaceNet"],
+                        help="Victim model (default: config.py eval_frs[0]).")
+    parser.add_argument("--manifest", default="pairs_manifest_updated.json", help="Pairs manifest JSON.")
+    parser.add_argument("--tag", default="", help="Label appended to output folder and CSV names.")
+    parser.add_argument("--select-by", default="victim", choices=["victim", "surrogate"],
+                        help="Step selection: 'victim' (default) or 'surrogate' (victim queried once per pair).")
+    parser.add_argument("--max-pairs", type=int, default=None, help="Only use the first N pairs.")
     args = parser.parse_args()
-    run_adv_tgd(run_ablation=args.ablation)
+    run_adv_tgd(run_ablation=args.ablation, train_frs=args.train_frs, victim=args.victim,
+                manifest=args.manifest, tag=args.tag, select_by=args.select_by, max_pairs=args.max_pairs)

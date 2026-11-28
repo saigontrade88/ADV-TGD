@@ -93,6 +93,8 @@ class SimpleSrcTgtDataset(Dataset):
         if len(self.src_names) == 0 or len(self.tgt_names) == 0:
             raise RuntimeError("No images found in src/ or target/.")
 
+        print(f"[INFO] Found {len(self.src_names)} source images and {len(self.tgt_names)} target images.")
+        
         if self.target_mode == "fixed":
             if self.fixed_target_name is None:
                 raise ValueError("target_mode='fixed' requires fixed_target_name")
@@ -163,12 +165,12 @@ class SimpleSrcTgtDataset(Dataset):
 
     # ---------- standard batch-style item ----------
     def __getitem__(self, idx: int) -> Dict[str, Any]:
-        src_name = self.src_names[idx]
-        tgt_idx = self._pick_target_idx(idx)
-        tgt_name = self.tgt_names[tgt_idx]
+        src_name = self.src_names[idx] #src_img_filename
+        tgt_idx = self._pick_target_idx(idx) # round-robin, random, or fixed target index
+        tgt_name = self.tgt_names[tgt_idx] #tgt_img_filename
 
-        src_path = os.path.join(self.src_dir, src_name)
-        tgt_path = os.path.join(self.tgt_dir, tgt_name)
+        src_path = os.path.join(self.src_dir, src_name) #src_img_path
+        tgt_path = os.path.join(self.tgt_dir, tgt_name) #tgt_img_path
 
         src_img = self._load_rgb(src_path)
         tgt_img = self._load_rgb(tgt_path)
@@ -179,8 +181,8 @@ class SimpleSrcTgtDataset(Dataset):
         heatmap_t = self._load_heatmap_for_target(tgt_name)
 
         return {
-            "src": src_t,
-            "tgt": tgt_t,
+            "src": src_t, # src image tensor
+            "tgt": tgt_t, # tgt image tensor
             "text": text,
             "heatmap": heatmap_t,
             "src_name": src_name,
