@@ -1,0 +1,35 @@
+# Datasets
+CelebAMask-HQ.zip
+*.zip
+celeba-hq_sample/
+data/
+
+# Pretrained weights (download separately, see README)
+pretrained_model/
+
+# Weights and checkpoints anywhere (fr_model/*.py stays tracked)
+*.pt
+*.pth
+*.pth.tar
+*.ckpt
+*.safetensors
+*.onnx
+*.bin
+checkpoints/
+outputs/
+results/
+logs/
+
+# Python and tooling
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.vscode/
+.idea/
+.DS_Store
+
+# Secrets and local output
+.env
+*.log
+slurm-*.out
+*.csv
