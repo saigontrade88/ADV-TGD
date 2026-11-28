@@ -32,4 +32,20 @@ __pycache__/
 .env
 *.log
 slurm-*.out
-*.csvidentity_CelebA.txt
+*.out
+*.csv
+
+# Dataset labels (CelebA license)
+identity_CelebA.txt
+
+# Local experiment outputs
+5_pairs/
+30_pairs_round_robin/
+30_pairs_validation/
+fp_test_out/
+results_*/
+
+# Local notes and scripts
+COMMANDS.md
+SURROGATE.md
+sweep_ensembles_cpu.sbatch
