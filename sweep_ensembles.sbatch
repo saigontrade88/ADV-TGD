@@ -9,7 +9,6 @@
 #SBATCH --mem=32G
 #SBATCH --gres=gpu:A100:1
 #SBATCH --output=sweep_%A_%a.log
-#SBATCH --mail-user=longdang@usf.edu
 #SBATCH --mail-type=END,FAIL
 
 # One array task per ensemble subset. Victim: FaceNet. Surrogate pool: IRSE50, MobileFace, IR152.

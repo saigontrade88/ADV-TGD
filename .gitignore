@@ -32,4 +32,4 @@ __pycache__/
 .env
 *.log
 slurm-*.out
-*.csv
+*.csvidentity_CelebA.txt
